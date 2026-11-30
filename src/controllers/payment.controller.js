@@ -266,8 +266,21 @@ exports.createPaymentOrder = async (req, res) => {
       }
 
       const price = menuItem.discountedPrice || menuItem.price;
-      const subtotal = price * item.quantity;
-      orderItems.push({ menuId: menuItem._id, name: menuItem.name, image: menuItem.image, price, quantity: item.quantity, subtotal, itemNote: item.itemNote || "" });
+
+      // Apply modifiers server-side — price from DB, never trusted from client
+      let modifierExtra = 0;
+      if (Array.isArray(item.modifiers) && item.modifiers.length > 0) {
+        for (const modReq of item.modifiers) {
+          const dbMod = (menuItem.modifiers || []).find(
+            m => m._id.toString() === String(modReq.id) && m.isAvailable !== false
+          );
+          if (dbMod) modifierExtra += dbMod.price;
+        }
+      }
+
+      const unitPrice = price + modifierExtra;
+      const subtotal = unitPrice * item.quantity;
+      orderItems.push({ menuId: menuItem._id, name: menuItem.name, image: menuItem.image, price: unitPrice, quantity: item.quantity, subtotal, itemNote: item.itemNote || "" });
       totalItems += item.quantity;
       subtotalAmount += subtotal;
     }
