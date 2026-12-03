@@ -86,6 +86,24 @@ const settingSchema = new mongoose.Schema(
       default: "23:00",
     },
 
+    // When true, shopOpen is automatically flipped by the opening/closing
+    // hours schedule. When false, admin controls shopOpen manually.
+    autoHoursEnabled: {
+      type: Boolean,
+      default: false,
+    },
+
+    // Maximum delivery distance in km (0 = no limit)
+    deliveryRadiusKm: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
+    // Restaurant GPS coordinates — used for delivery radius enforcement.
+    deliveryLatitude:  { type: Number, default: null },
+    deliveryLongitude: { type: Number, default: null },
+
     currency: {
       type: String,
       default: "INR",

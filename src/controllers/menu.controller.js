@@ -1,6 +1,7 @@
 const Menu     = require("../models/Menu");
 const Category = require("../models/Category");
 const mongoose = require("mongoose");
+const { logAdminActivity } = require("../services/staffActivityService");
 
 // Helper: validate ObjectId and return 400 if invalid
 function badId(id, res) {
@@ -79,6 +80,8 @@ const createMenu = async (req, res) => {
       name: trimmedName,
       restaurantId,
     });
+
+    logAdminActivity({ admin: req.user, action: "Created Menu Item", entityType: "Menu", entityId: menu._id, newValue: menu.name, req }).catch(() => {});
 
     return res.status(201).json({
       success: true,
@@ -276,6 +279,7 @@ const updateMenu = async (req, res) => {
       { returnDocument: 'after', runValidators: true }
     );
 
+    logAdminActivity({ admin: req.user, action: "Updated Menu Item", entityType: "Menu", entityId: updatedMenu?._id, newValue: updatedMenu?.name, req }).catch(() => {});
     return res.status(200).json({ success: true, message: "Menu updated successfully", data: updatedMenu });
   } catch (error) {
     console.error("Update Menu Error:", error);
@@ -294,6 +298,7 @@ const deleteMenu = async (req, res) => {
       return res.status(404).json({ success: false, message: "Menu item not found" });
     }
 
+    logAdminActivity({ admin: req.user, action: "Deleted Menu Item", entityType: "Menu", entityId: deleted._id, oldValue: deleted.name, req }).catch(() => {});
     return res.status(200).json({ success: true, message: "Menu deleted successfully" });
   } catch (error) {
     console.error("Delete Menu Error:", error);

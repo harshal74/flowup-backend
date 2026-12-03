@@ -161,13 +161,13 @@ const updateSettings = async (req, res) => {
 
     const numberFields = [
       "deliveryCharge", "minimumOrderAmount", "averagePreparationTime",
-      "sgstRate", "cgstRate",
+      "sgstRate", "cgstRate", "deliveryRadiusKm", "deliveryLatitude", "deliveryLongitude",
     ];
     for (const field of numberFields) {
       if (req.body[field] !== undefined) allowedUpdates[field] = req.body[field];
     }
 
-    const boolFields = ["feedbackEnabled", "whatsappNotificationsEnabled", "gstEnabled", "onlineDeliveryEnabled"];
+    const boolFields = ["feedbackEnabled", "whatsappNotificationsEnabled", "gstEnabled", "onlineDeliveryEnabled", "autoHoursEnabled"];
     for (const field of boolFields) {
       if (req.body[field] !== undefined) allowedUpdates[field] = req.body[field];
     }

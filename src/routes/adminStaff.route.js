@@ -12,6 +12,9 @@ const ctrl    = require("../controllers/adminStaff.controller");
 // All routes require admin auth
 router.use(protect);
 
+// Admin's own audit trail — MUST be before /:id
+router.get("/admin-activity",        ctrl.getAdminActivity);
+
 // Staff listing
 router.get("/",                      ctrl.getStaff);
 router.get("/pending",               ctrl.getPendingRequests);

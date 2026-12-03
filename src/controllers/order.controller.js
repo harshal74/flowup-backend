@@ -15,7 +15,7 @@ const {
 } = require("../services/whatsapp.service");
 const { deductInventoryForOrder } = require("../services/inventoryDeduction.service");
 const { verifyGuestTableRequest, findBlockingReservation } = require("../services/table.service");
-const { withTrackingToken } = require("../utils/orderTracking");
+const { withTrackingToken, verifyTrackingToken } = require("../utils/orderTracking");
 
 /**
  * Generate a high-entropy order number.
@@ -139,6 +139,32 @@ const createOrder = async (req, res) => {
       });
     }
 
+    // ── Opening/closing hours check (when autoHoursEnabled) ────
+    // Server is in UTC; we compare using the restaurant's configured times.
+    // openingTime and closingTime are stored as "HH:MM" (24h, local time).
+    // We use the offset from the Setting if present, else assume IST (+05:30).
+    if (settings && settings.autoHoursEnabled && settings.openingTime && settings.closingTime) {
+      const nowUtcMins = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
+      // IST offset default; country-specific offsets could come from settings.countryCode
+      // For now we keep it simple: IST (+330 min) is the deployment target
+      const offsetMins = 330; // IST = UTC+5:30
+      const localMins  = (nowUtcMins + offsetMins) % 1440;
+      const [oh, om]   = settings.openingTime.split(":").map(Number);
+      const [ch, cm]   = settings.closingTime.split(":").map(Number);
+      const openMins   = oh * 60 + om;
+      const closeMins  = ch * 60 + cm;
+      const isOpen     = closeMins > openMins
+        ? localMins >= openMins && localMins < closeMins          // same-day window
+        : localMins >= openMins || localMins < closeMins;         // overnight window
+      if (!isOpen) {
+        return res.status(403).json({
+          success: false,
+          message: `Orders are only accepted between ${settings.openingTime} and ${settings.closingTime}. Please come back during opening hours.`,
+          code: "OUTSIDE_HOURS",
+        });
+      }
+    }
+
     // ── Online delivery enabled check ──────────────────────────
     // onlineDeliveryEnabled defaults to true so existing restaurants are unaffected.
     // When explicitly set to false, DELIVERY orders are rejected here (backend enforcement).
@@ -246,6 +272,33 @@ const createOrder = async (req, res) => {
       const locResult = validateDeliveryLocation(deliveryLocation);
       if (!locResult.valid) {
         return res.status(400).json({ success: false, message: locResult.message });
+      }
+
+      // ── Delivery radius check ─────────────────────────────────
+      // If the restaurant has configured a deliveryRadiusKm > 0 and the
+      // customer provided GPS coordinates, reject orders outside the radius.
+      // Uses the Haversine formula — no external service needed.
+      const radiusKm = settings?.deliveryRadiusKm || 0;
+      if (radiusKm > 0 && deliveryLocation?.latitude && deliveryLocation?.longitude) {
+        const restaurantLat = settings?.deliveryLatitude;
+        const restaurantLng = settings?.deliveryLongitude;
+        if (restaurantLat && restaurantLng) {
+          const R   = 6371; // Earth radius in km
+          const dLat = (deliveryLocation.latitude  - restaurantLat)  * Math.PI / 180;
+          const dLng = (deliveryLocation.longitude - restaurantLng) * Math.PI / 180;
+          const a   = Math.sin(dLat / 2) ** 2
+                    + Math.cos(restaurantLat * Math.PI / 180)
+                    * Math.cos(deliveryLocation.latitude * Math.PI / 180)
+                    * Math.sin(dLng / 2) ** 2;
+          const distKm = 2 * R * Math.asin(Math.sqrt(a));
+          if (distKm > radiusKm) {
+            return res.status(400).json({
+              success: false,
+              code: "OUT_OF_DELIVERY_RANGE",
+              message: `Sorry, we only deliver within ${radiusKm} km. Your location is ${distKm.toFixed(1)} km away.`,
+            });
+          }
+        }
       }
     }
 
@@ -1027,6 +1080,91 @@ const dispatchDeliveryOrder = async (req, res) => {
   }
 };
 
+// ── GET /api/orders/search ───────────────────────────────────────
+// Admin: quick lookup by order number prefix OR customer mobile.
+// Returns up to 20 results, always scoped to req.user.restaurantId.
+const searchOrders = async (req, res) => {
+  try {
+    const restaurantId = req.user.restaurantId;
+    const q = String(req.query.q || "").trim().slice(0, 64);
+    if (!q) return res.status(400).json({ success: false, message: "Query param `q` is required." });
+
+    const isNumeric = /^\d+$/.test(q);
+    const filter = {
+      restaurantId,
+      $or: [
+        { orderNumber: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" } },
+      ],
+    };
+
+    // If query looks like a mobile number, also search by customer mobile
+    if (isNumeric && q.length >= 7) {
+      const customers = await (require("../models/Customer"))
+        .find({ restaurantId, mobile: { $regex: q, $options: "i" } })
+        .select("_id").lean();
+      if (customers.length) {
+        filter.$or.push({ customerId: { $in: customers.map(c => c._id) } });
+      }
+    }
+
+    const orders = await Order.find(filter)
+      .populate("customerId", "name mobile")
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .lean();
+
+    return res.status(200).json({ success: true, count: orders.length, data: orders });
+  } catch (err) {
+    console.error("Search Orders Error:", err);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+// ── PATCH /api/public/orders/:orderNumber/cancel ─────────────────
+// Customer can cancel a PENDING order before the restaurant accepts it.
+// Requires the tracking token (same as the status page).
+const cancelOrderByCustomer = async (req, res) => {
+  const notFound = () => res.status(404).json({ success: false, message: "Order not found." });
+  try {
+    const orderNumber = String(req.params.orderNumber || "").trim();
+    const token = req.headers["x-order-token"];
+    if (!orderNumber || typeof token !== "string" || !token) return notFound();
+
+    const order = await Order.findOne({ orderNumber, restaurantId: req.restaurantId })
+      .populate("customerId", "name mobile");
+    if (!order || !verifyTrackingToken(order, token)) return notFound();
+
+    if (order.status !== "PENDING") {
+      return res.status(409).json({
+        success: false,
+        code: "CANNOT_CANCEL",
+        message: order.status === "CANCELLED"
+          ? "This order is already cancelled."
+          : "Your order is already being prepared and cannot be cancelled. Please contact the restaurant.",
+      });
+    }
+
+    const reason = typeof req.body?.reason === "string"
+      ? req.body.reason.trim().slice(0, 200)
+      : "Cancelled by customer";
+
+    order.status             = "CANCELLED";
+    order.cancellationReason = reason;
+    await order.save();
+
+    emitToRestaurant(order.restaurantId, "order_status_updated", {
+      orderId:            order._id,
+      status:             "CANCELLED",
+      cancellationReason: reason,
+    });
+
+    return res.status(200).json({ success: true, message: "Order cancelled successfully." });
+  } catch (err) {
+    console.error("Customer Cancel Order Error:", err);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
 module.exports = {
   createOrder,
   getOrders,
@@ -1036,4 +1174,6 @@ module.exports = {
   updateOrderStatus,
   updateEstimatedTime,
   dispatchDeliveryOrder,
+  cancelOrderByCustomer,
+  searchOrders,
 };

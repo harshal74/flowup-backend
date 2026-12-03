@@ -1,8 +1,9 @@
-const mongoose = require("mongoose");
+const mongoose    = require("mongoose");
 const Expense = require("../models/Expense");
 const Staff = require("../models/Staff");
 const { EXPENSE_CATEGORIES } = Expense;
 const financialService = require("../services/financial.service");
+const { logAdminActivity } = require("../services/staffActivityService");
 
 function isValidId(id) {
   return mongoose.Types.ObjectId.isValid(id);
@@ -189,6 +190,7 @@ const createExpense = async (req, res) => {
       createdBy: req.user._id || null, // server-derived
     });
 
+    logAdminActivity({ admin: req.user, action: "Created Expense", entityType: "Expense", entityId: expense._id, newValue: `${expense.category} ₹${expense.amount}`, req }).catch(() => {});
     return res.status(201).json({ success: true, message: "Expense recorded successfully", data: expense });
   } catch (error) {
     console.error("Create Expense Error:", error);

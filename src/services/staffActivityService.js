@@ -25,6 +25,8 @@ async function logActivity({
     await StaffActivity.create({
       restaurantId: staff.restaurantId,
       staffId:      staff._id,
+      adminId:      null,
+      actorType:    "STAFF",
       staffName:    staff.name,
       role:         staff.role,
       action,
@@ -37,9 +39,42 @@ async function logActivity({
       timestamp:    new Date(),
     });
   } catch (err) {
-    // Silently discard — logging must never fail a primary action
     console.error("[StaffActivity] Failed to log activity:", err.message);
   }
 }
 
-module.exports = { logActivity };
+/**
+ * Log an admin action — same schema, actorType = "ADMIN".
+ */
+async function logAdminActivity({
+  admin,
+  action,
+  entityType = "",
+  entityId = null,
+  oldValue = "",
+  newValue = "",
+  req = null,
+}) {
+  try {
+    await StaffActivity.create({
+      restaurantId: admin.restaurantId,
+      staffId:      null,
+      adminId:      admin._id,
+      actorType:    "ADMIN",
+      staffName:    admin.name || "Admin",
+      role:         admin.role || "ADMIN",
+      action,
+      entityType,
+      entityId:     entityId || null,
+      oldValue:     String(oldValue || ""),
+      newValue:     String(newValue || ""),
+      ipAddress:    req ? (req.ip || req.headers["x-forwarded-for"] || "") : "",
+      userAgent:    req ? (req.headers["user-agent"] || "") : "",
+      timestamp:    new Date(),
+    });
+  } catch (err) {
+    console.error("[AdminActivity] Failed to log activity:", err.message);
+  }
+}
+
+module.exports = { logActivity, logAdminActivity };

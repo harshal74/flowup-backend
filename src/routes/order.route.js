@@ -11,6 +11,8 @@ const {
   updateOrderStatus,
   updateEstimatedTime,
   dispatchDeliveryOrder,
+  cancelOrderByCustomer,
+  searchOrders,
 } = require("../controllers/order.controller");
 
 const protect = require("../middleware/auth.middleware");
@@ -116,6 +118,9 @@ router.post("/", orderIpLimiter, orderLimiter, resolvePublicRestaurant, createOr
 
 router.get("/", protect, getOrders);
 
+// Admin quick search — MUST be before /:id or Express captures "search" as an id
+router.get("/search", protect, searchOrders);
+
 router.get("/:id", protect, getOrderById);
 
 router.patch(
@@ -148,6 +153,13 @@ router.patch(
   "/:id/dispatch",
   protect,
   dispatchDeliveryOrder
+);
+
+// Customer cancels a PENDING order (public, needs tracking token)
+router.patch(
+  "/public/:orderNumber/cancel",
+  resolvePublicRestaurant,
+  cancelOrderByCustomer
 );
 
 module.exports = router;

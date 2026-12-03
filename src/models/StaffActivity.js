@@ -12,7 +12,20 @@ const staffActivitySchema = new mongoose.Schema(
     staffId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Staff",
-      required: true,
+      default: null,       // null when action performed by admin
+    },
+
+    // Admin who performed the action (null for staff actions)
+    adminId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Admin",
+      default: null,
+    },
+
+    actorType: {
+      type: String,
+      enum: ["STAFF", "ADMIN"],
+      default: "STAFF",
     },
 
     staffName: {
@@ -72,6 +85,7 @@ const staffActivitySchema = new mongoose.Schema(
 
 staffActivitySchema.index({ restaurantId: 1, timestamp: -1 });
 staffActivitySchema.index({ staffId: 1 });
+staffActivitySchema.index({ adminId: 1 });
 
 module.exports =
   mongoose.models.StaffActivity ||

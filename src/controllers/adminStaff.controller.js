@@ -655,3 +655,31 @@ exports.getStaffActivity = async (req, res) => {
     return res.status(500).json({ success: false, message: "Internal server error" });
   }
 };
+
+// ── GET /api/admin/activity — admin's own audit log ──────────────
+exports.getAdminActivity = async (req, res) => {
+  try {
+    const restaurantId = req.user.restaurantId;
+    const days  = Math.min(Math.max(Number(req.query.days) || 30, 1), 365);
+    const page  = Math.max(Number(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    const skip  = (page - 1) * limit;
+    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+
+    const filter = {
+      restaurantId,
+      actorType: "ADMIN",
+      timestamp: { $gte: since },
+    };
+
+    const [data, total] = await Promise.all([
+      StaffActivity.find(filter).sort({ timestamp: -1 }).skip(skip).limit(limit).lean(),
+      StaffActivity.countDocuments(filter),
+    ]);
+
+    return res.status(200).json({ success: true, total, page, limit, data });
+  } catch (err) {
+    console.error("Admin getAdminActivity:", err);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
