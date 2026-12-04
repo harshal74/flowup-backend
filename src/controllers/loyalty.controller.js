@@ -41,24 +41,22 @@ exports.earnPoints = async (req, res) => {
     if (!order.customerId) {
       return res.status(400).json({ success: false, message: "No customer linked to this order." });
     }
-    // Check not already earned for this order
-    const existing = await LoyaltyPoints.findOne({
-      restaurantId,
-      customerId: order.customerId,
-      "transactions.orderId": order._id,
-      "transactions.type": "EARN",
-    }).lean();
-    if (existing) {
-      return res.status(409).json({ success: false, message: "Points already earned for this order." });
-    }
 
     const points = Math.floor(order.totalAmount * POINTS_PER_RUPEE);
     if (points < 1) {
       return res.status(200).json({ success: true, message: "Order too small to earn points.", pointsEarned: 0 });
     }
 
-    const record = await LoyaltyPoints.findOneAndUpdate(
-      { restaurantId, customerId: order.customerId },
+    // Atomic earn: the $not/$elemMatch condition ensures only one request wins
+    // even under concurrent calls for the same order. If the guard fails
+    // (record already has an EARN for this orderId) → findOneAndUpdate returns null.
+    const result = await LoyaltyPoints.findOneAndUpdate(
+      {
+        restaurantId,
+        customerId: order.customerId,
+        // Guard: orderId must NOT already exist in transactions as an EARN
+        "transactions": { $not: { $elemMatch: { orderId: order._id, type: "EARN" } } },
+      },
       {
         $inc: { balance: points, lifetimeEarned: points },
         $push: { transactions: { type: "EARN", points, orderId: order._id, note: `Order #${order.orderNumber}` } },
@@ -66,8 +64,18 @@ exports.earnPoints = async (req, res) => {
       { upsert: true, new: true }
     );
 
-    return res.status(200).json({ success: true, pointsEarned: points, balance: record.balance });
+    if (!result) {
+      return res.status(409).json({ success: false, message: "Points already earned for this order." });
+    }
+
+    return res.status(200).json({ success: true, pointsEarned: points, balance: result.balance });
   } catch (err) {
+    // E11000 on upsert = concurrent request inserted the document first.
+    // Both requests pass the $not guard and race to upsert; the loser gets 11000.
+    // This is correct behaviour — the winner already earned the points.
+    if (err && err.code === 11000) {
+      return res.status(409).json({ success: false, message: "Points already earned for this order." });
+    }
     console.error("Loyalty earnPoints error:", err);
     return res.status(500).json({ success: false, message: "Internal server error." });
   }

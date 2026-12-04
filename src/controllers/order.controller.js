@@ -7,15 +7,17 @@ const crypto   = require("crypto");
 const { emitToRestaurant } = require("../socket");
 const { validateDeliveryLocation } = require("../utils/validateLocation");
 const { isValidMobile, normalizeMobile, MOBILE_ERROR_MESSAGE } = require("../utils/validateMobile");
-const {
-  sendOrderStatusWhatsApp,
+const { sendOrderStatusWhatsApp,
   buildOrderPlacedMessage,
   buildOrderAcceptedMessage,
   buildOrderRejectedMessage,
+  buildOrderReadyMessage,
+  buildOutForDeliveryMessage,
 } = require("../services/whatsapp.service");
 const { deductInventoryForOrder } = require("../services/inventoryDeduction.service");
 const { verifyGuestTableRequest, findBlockingReservation } = require("../services/table.service");
 const { withTrackingToken, verifyTrackingToken } = require("../utils/orderTracking");
+const { shouldBeOpen } = require("../services/autoHours.service"); // unified hours check
 
 /**
  * Generate a high-entropy order number.
@@ -140,23 +142,11 @@ const createOrder = async (req, res) => {
     }
 
     // ── Opening/closing hours check (when autoHoursEnabled) ────
-    // Server is in UTC; we compare using the restaurant's configured times.
-    // openingTime and closingTime are stored as "HH:MM" (24h, local time).
-    // We use the offset from the Setting if present, else assume IST (+05:30).
+    // Uses the same shouldBeOpen() logic as the auto-hours scheduler so the
+    // two checks are always in sync. IST assumed (UTC+330).
     if (settings && settings.autoHoursEnabled && settings.openingTime && settings.closingTime) {
-      const nowUtcMins = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
-      // IST offset default; country-specific offsets could come from settings.countryCode
-      // For now we keep it simple: IST (+330 min) is the deployment target
-      const offsetMins = 330; // IST = UTC+5:30
-      const localMins  = (nowUtcMins + offsetMins) % 1440;
-      const [oh, om]   = settings.openingTime.split(":").map(Number);
-      const [ch, cm]   = settings.closingTime.split(":").map(Number);
-      const openMins   = oh * 60 + om;
-      const closeMins  = ch * 60 + cm;
-      const isOpen     = closeMins > openMins
-        ? localMins >= openMins && localMins < closeMins          // same-day window
-        : localMins >= openMins || localMins < closeMins;         // overnight window
-      if (!isOpen) {
+      const isOpen = shouldBeOpen(settings.openingTime, settings.closingTime);
+      if (isOpen === false) {
         return res.status(403).json({
           success: false,
           message: `Orders are only accepted between ${settings.openingTime} and ${settings.closingTime}. Please come back during opening hours.`,
@@ -947,7 +937,6 @@ const updateOrderStatus = async (req, res) => {
     // Notify the customer when admin marks an order READY.
     // Fire-and-forget — never blocks the response.
     if (status === "READY") {
-      const { buildOrderReadyMessage } = require("../services/whatsapp.service");
       Setting.findOne({ restaurantId })
         .select("restaurantName whatsappNotificationsEnabled countryCode")
         .lean()
@@ -1057,12 +1046,10 @@ const dispatchDeliveryOrder = async (req, res) => {
     });
 
     // WhatsApp notification for out_for_delivery (fire-and-forget)
-    const Setting = require("../models/Setting");
     try {
       const settings = await Setting.findOne({ restaurantId }).select("restaurantName whatsappNotificationsEnabled countryCode").lean();
       if (settings?.whatsappNotificationsEnabled !== false) {
         await order.populate("customerId", "mobile name");
-        const { sendOrderStatusWhatsApp, buildOutForDeliveryMessage } = require("../services/whatsapp.service");
         sendOrderStatusWhatsApp({
           mobile: order.customerId?.mobile,
           countryContext: settings?.countryCode,
@@ -1129,6 +1116,11 @@ const cancelOrderByCustomer = async (req, res) => {
     const orderNumber = String(req.params.orderNumber || "").trim();
     const token = req.headers["x-order-token"];
     if (!orderNumber || typeof token !== "string" || !token) return notFound();
+
+    // req.restaurantId comes from resolvePublicRestaurant — must be present
+    if (!req.restaurantId) {
+      return res.status(400).json({ success: false, message: "Restaurant context is required." });
+    }
 
     const order = await Order.findOne({ orderNumber, restaurantId: req.restaurantId })
       .populate("customerId", "name mobile");
