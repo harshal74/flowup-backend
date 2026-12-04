@@ -68,6 +68,29 @@ async function createOrderFromIntent(intent) {
   // Find/create customer
   let customer = await Customer.findOne({ restaurantId, mobile: intent.customer.mobile });
   if (customer && customer.isBlocked) throw new Error("Customer is blocked");
+
+  // ── Shop open + hours check ────────────────────────────────────
+  // The intent was validated when the customer initiated payment, but the
+  // shop may have closed by the time the webhook/verify arrives. Reject the
+  // order creation so the payment enters a "refund needed" state rather than
+  // creating an order the restaurant cannot fulfil.
+  const shopSettings = await Setting.findOne({ restaurantId })
+    .select("shopOpen autoHoursEnabled openingTime closingTime")
+    .lean();
+  if (shopSettings && shopSettings.shopOpen === false) {
+    throw Object.assign(new Error("Restaurant is currently closed."), { code: "SHOP_CLOSED", httpStatus: 403 });
+  }
+  if (shopSettings && shopSettings.autoHoursEnabled && shopSettings.openingTime && shopSettings.closingTime) {
+    const { shouldBeOpen } = require("../services/autoHours.service");
+    const isOpen = shouldBeOpen(shopSettings.openingTime, shopSettings.closingTime);
+    if (isOpen === false) {
+      throw Object.assign(
+        new Error(`Orders only accepted between ${shopSettings.openingTime} and ${shopSettings.closingTime}.`),
+        { code: "OUTSIDE_HOURS", httpStatus: 403 }
+      );
+    }
+  }
+
   if (!customer) {
     customer = await Customer.create({
       restaurantId,

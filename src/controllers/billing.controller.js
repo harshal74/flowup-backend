@@ -52,6 +52,10 @@ exports.getUnpaidOrders = async (req, res) => {
       status:        "COMPLETED",
       paymentStatus: "PENDING",
       $or: [{ billId: null }, { billId: { $exists: false } }],
+      // Only show orders from the last 30 days — older unbilled orders are
+      // shown in Bill History. This prevents thousands of old records from
+      // cluttering the billing screen for active restaurants.
+      createdAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
     };
     if (table)    filter.tableNumber = Number(table);
     if (customer) filter.customerId  = { $in: customerIds };
@@ -175,7 +179,9 @@ exports.generateBill = async (req, res) => {
     let rawSubtotal = 0;
     const items = [];
     orders.forEach(order => {
-      rawSubtotal += order.totalAmount;
+      // Use subtotalAmount (items only), not totalAmount (which includes delivery charge).
+      // This ensures the bill reflects food cost only — delivery charges are not re-billed.
+      rawSubtotal += order.subtotalAmount;
       order.items.forEach(item => {
         items.push({ menuItemId: item.menuId, name: item.name, quantity: item.quantity, price: item.price, total: item.subtotal });
       });
@@ -465,21 +471,24 @@ async function settlePaidBill(req, restaurantId, bill) {
           });
 
           // Audit log — fire-and-forget, never blocks the billing response
-          // req.user is the admin/staff who confirmed payment
-          logActivity({
-            staff: {
-              _id:          req.user._id,
-              restaurantId: req.user.restaurantId,
-              name:         req.user.name || req.user.email || "Staff",
-              role:         req.user.role || "ADMIN",
-            },
-            action:     "TABLE_RESERVATION_COMPLETED",
-            entityType: "TableReservation",
-            entityId:   completedReservation._id,
-            oldValue:   `Table ${completedReservation.tableNumber} — ${completedReservation.guestName} (${completedReservation.numberOfPeople} ${completedReservation.numberOfPeople === 1 ? "person" : "people"})`,
-            newValue:   "COMPLETED — Dine-in bill paid",
-            req,
-          });
+          // actor can be admin (req.user) or staff waiter (req.staff)
+          const actor = req.user || req.staff;
+          if (actor) {
+            logActivity({
+              staff: {
+                _id:          actor._id,
+                restaurantId: actor.restaurantId,
+                name:         actor.name || actor.email || "Staff",
+                role:         actor.role || "ADMIN",
+              },
+              action:     "TABLE_RESERVATION_COMPLETED",
+              entityType: "TableReservation",
+              entityId:   completedReservation._id,
+              oldValue:   `Table ${completedReservation.tableNumber} — ${completedReservation.guestName} (${completedReservation.numberOfPeople} ${completedReservation.numberOfPeople === 1 ? "person" : "people"})`,
+              newValue:   "COMPLETED — Dine-in bill paid",
+              req,
+            });
+          } // end if (actor)
 
           // Expose reservation details in the response so the frontend can
           // show the "Reservation Completed" notification to Admin/Assistant.
