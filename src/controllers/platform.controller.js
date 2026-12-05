@@ -312,6 +312,24 @@ exports.getRestaurantDetail = async (req, res) => {
       return res.status(404).json({ success: false, message: "Restaurant not found." });
     }
 
+    // ── Strip platform-private and secret fields ──────────────
+    // subscriptionAmount, suspendedBy, deletedAt — platform private.
+    // razorpayKeySecretEncrypted, razorpayWebhookSecretEncrypted — never expose ciphertext.
+    // razorpayKeyId is NOT a secret and can be included.
+    delete settings.subscriptionAmount;
+    delete settings.suspendedBy;
+    delete settings.deletedAt;
+    delete settings.razorpayKeySecretEncrypted;
+    delete settings.razorpayWebhookSecretEncrypted;
+
+    // Add safe boolean indicators so the platform UI can show credential status
+    // without ever receiving secret values.
+    const { getRazorpayConfigStatus } = require("../services/razorpayCredentials.service");
+    const razorpayStatus = await getRazorpayConfigStatus(restaurantId);
+    settings.razorpayKeySecretSet      = razorpayStatus.keySecretSet;
+    settings.razorpayWebhookSecretSet  = razorpayStatus.webhookSecretSet;
+    settings.onlinePaymentEnabled      = razorpayStatus.onlinePaymentEnabled;
+
     // Get admin info (no password/hash)
     const admin = await Admin.findOne({ restaurantId, role: "ADMIN" })
       .select("name email mobile isActive lastLogin createdAt")
@@ -713,10 +731,124 @@ exports.resetAdminPassword = async (req, res) => {
 };
 
 // ══════════════════════════════════════════════════════════════════
+// PATCH /api/platform/restaurants/:restaurantId/razorpay
+// Set, update or remove per-restaurant Razorpay credentials.
+// SUPER_ADMIN only (enforced by platformAuth middleware).
+//
+// Body (all fields optional — omitted = no change, null = clear):
+//   { razorpayKeyId?: string|null,
+//     razorpayKeySecret?: string|null,
+//     razorpayWebhookSecret?: string|null }
+//
+// Response: { razorpayKeyId, razorpayKeySecretSet, razorpayWebhookSecretSet, onlinePaymentEnabled }
+// NEVER returns secrets or encrypted ciphertext.
+// ══════════════════════════════════════════════════════════════════
+exports.updateRazorpayConfig = async (req, res) => {
+  try {
+    const { restaurantId } = req.params;
+
+    const settings = await Setting.findOne({ restaurantId });
+    if (!settings) {
+      return res.status(404).json({ success: false, message: "Restaurant not found." });
+    }
+
+    // ── Load encryption key ───────────────────────────────────
+    const encKey = process.env.RAZORPAY_CREDS_ENC_KEY;
+    if (!encKey) {
+      console.error("[Platform] RAZORPAY_CREDS_ENC_KEY is not set — cannot encrypt credentials.");
+      return res.status(500).json({ success: false, message: "Credential encryption is not configured on this server." });
+    }
+
+    const { encrypt } = require("../utils/encrypt");
+    const { razorpayKeyId, razorpayKeySecret, razorpayWebhookSecret } = req.body;
+
+    // ── razorpayKeyId ─────────────────────────────────────────
+    if (razorpayKeyId !== undefined) {
+      if (razorpayKeyId === null || razorpayKeyId === "") {
+        settings.razorpayKeyId = null;
+      } else {
+        const kid = String(razorpayKeyId).trim();
+        if (!kid.startsWith("rzp_")) {
+          return res.status(400).json({ success: false, message: "razorpayKeyId must start with 'rzp_'." });
+        }
+        settings.razorpayKeyId = kid;
+      }
+    }
+
+    // ── razorpayKeySecret ─────────────────────────────────────
+    // Only update if explicitly provided and non-empty. Null = clear. Omitted = keep existing.
+    if (razorpayKeySecret !== undefined) {
+      if (razorpayKeySecret === null || razorpayKeySecret === "") {
+        settings.razorpayKeySecretEncrypted = null;
+      } else {
+        const secret = String(razorpayKeySecret).trim();
+        if (secret.length < 10) {
+          return res.status(400).json({ success: false, message: "razorpayKeySecret appears too short." });
+        }
+        try {
+          settings.razorpayKeySecretEncrypted = encrypt(secret, encKey);
+        } catch (encErr) {
+          console.error("[Platform] Failed to encrypt razorpayKeySecret:", encErr.message);
+          return res.status(500).json({ success: false, message: "Failed to encrypt payment credentials." });
+        }
+      }
+    }
+
+    // ── razorpayWebhookSecret ─────────────────────────────────
+    if (razorpayWebhookSecret !== undefined) {
+      if (razorpayWebhookSecret === null || razorpayWebhookSecret === "") {
+        settings.razorpayWebhookSecretEncrypted = null;
+      } else {
+        const wsecret = String(razorpayWebhookSecret).trim();
+        if (wsecret.length < 8) {
+          return res.status(400).json({ success: false, message: "razorpayWebhookSecret appears too short." });
+        }
+        try {
+          settings.razorpayWebhookSecretEncrypted = encrypt(wsecret, encKey);
+        } catch (encErr) {
+          console.error("[Platform] Failed to encrypt razorpayWebhookSecret:", encErr.message);
+          return res.status(500).json({ success: false, message: "Failed to encrypt webhook credentials." });
+        }
+      }
+    }
+
+    await settings.save();
+
+    // Audit log — never include credential values
+    PlatformAuditLog.create({
+      action:           "RESTAURANT_RAZORPAY_UPDATED",
+      restaurantId,
+      restaurantName:   settings.restaurantName,
+      performedBy:      req.user._id,
+      performedByEmail: req.user.email,
+      metadata: {
+        keyIdSet:           !!settings.razorpayKeyId,
+        keySecretSet:       !!settings.razorpayKeySecretEncrypted,
+        webhookSecretSet:   !!settings.razorpayWebhookSecretEncrypted,
+      },
+    }).catch(() => {});
+
+    const mode                = settings.deliveryPaymentMode || "COD";
+    const onlinePaymentEnabled = !!(settings.razorpayKeyId && settings.razorpayKeySecretEncrypted && mode !== "COD");
+
+    return res.status(200).json({
+      success:              true,
+      message:              "Razorpay configuration updated.",
+      razorpayKeyId:        settings.razorpayKeyId || null,
+      razorpayKeySecretSet: !!settings.razorpayKeySecretEncrypted,
+      razorpayWebhookSecretSet: !!settings.razorpayWebhookSecretEncrypted,
+      onlinePaymentEnabled,
+    });
+  } catch (error) {
+    console.error("[Platform] updateRazorpayConfig error:", error.message);
+    return res.status(500).json({ success: false, message: "Failed to update Razorpay configuration." });
+  }
+};
+
+// ══════════════════════════════════════════════════════════════════
 // GET /api/platform/audit-logs — Platform audit trail
 // ══════════════════════════════════════════════════════════════════
-exports.getAuditLogs = async (req, res) => {
-  try {
+exports.getAuditLogs = async (req, res) => {  try {
     const { page = 1, limit = 30 } = req.query;
     const effectiveLimit = Math.min(Number(limit) || 30, 100);
     const effectivePage  = Math.max(Number(page) || 1, 1);

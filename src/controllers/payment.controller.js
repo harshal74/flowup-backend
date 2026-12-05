@@ -1,16 +1,24 @@
 /**
- * Payment Controller — Razorpay integration with server-side PaymentIntent.
+ * Payment Controller — Razorpay integration with per-restaurant credentials.
  *
  * Flow (PAYMENT_FIRST):
- * 1. POST /api/payment/create-order → validates items, stores PaymentIntent, creates Razorpay order
+ * 1. POST /api/payment/create-order  → validates items, stores PaymentIntent, creates Razorpay order
  * 2. Customer pays via Razorpay Checkout
  * 3. EITHER frontend calls POST /api/payment/verify-and-create-order
  *    OR Razorpay webhook calls POST /api/payment/webhook
  *    → whichever arrives first atomically transitions PaymentIntent → creates FlowUp Order
+ *
+ * Per-restaurant isolation:
+ *   • Credentials come from Setting.razorpayKeyId / razorpayKeySecretEncrypted /
+ *     razorpayWebhookSecretEncrypted — loaded via razorpayCredentials.service.js.
+ *   • process.env.RAZORPAY_* are NEVER used for restaurant payment processing.
+ *   • A restaurant without credentials returns 503 for all online payment operations.
+ *   • COD is unaffected and continues to work without any credentials.
  */
 
+"use strict";
+
 const crypto        = require("crypto");
-const Razorpay      = require("razorpay");
 const mongoose      = require("mongoose");
 const Order         = require("../models/Order");
 const PaymentIntent = require("../models/PaymentIntent");
@@ -22,15 +30,19 @@ const {
   sendOrderStatusWhatsApp,
   buildPaymentConfirmedMessage,
 } = require("../services/whatsapp.service");
-const { emitToRestaurant } = require("../socket");
+const { emitToRestaurant }         = require("../socket");
 const { validateDeliveryLocation } = require("../utils/validateLocation");
-const { withTrackingToken } = require("../utils/orderTracking");
+const { withTrackingToken }        = require("../utils/orderTracking");
+const {
+  getRazorpayForRestaurant,
+  getRestaurantRazorpayConfig,
+  getRazorpayConfigStatus,
+} = require("../services/razorpayCredentials.service");
 
 const INTENT_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
 
 /**
  * Generate a high-entropy order number for payment-created orders.
- * Matches the format used in order.controller.js for consistency.
  * Format: ORD-<timestamp_ms>-<6 hex chars uppercase>
  */
 function generateOrderNumber() {
@@ -38,22 +50,10 @@ function generateOrderNumber() {
   return `ORD-${Date.now()}-${suffix}`;
 }
 
-// ── Razorpay instance (lazy) ─────────────────────────────────────
-let razorpayInstance = null;
-function getRazorpay() {
-  if (!razorpayInstance) {
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!keyId || !keySecret) return null;
-    razorpayInstance = new Razorpay({ key_id: keyId, key_secret: keySecret });
-  }
-  return razorpayInstance;
-}
-
 // ══════════════════════════════════════════════════════════════════
-// Shared: Create FlowUp Order from a validated PaymentIntent
-// Called by BOTH frontend verification and webhook
-// Handles E11000 (duplicate key) gracefully — returns existing order
+// Shared: Create FlowUp Order from a validated PaymentIntent.
+// Called by BOTH frontend verification and webhook.
+// Handles E11000 (duplicate key) gracefully — returns existing order.
 // ══════════════════════════════════════════════════════════════════
 async function createOrderFromIntent(intent) {
   const restaurantId = intent.restaurantId;
@@ -70,10 +70,6 @@ async function createOrderFromIntent(intent) {
   if (customer && customer.isBlocked) throw new Error("Customer is blocked");
 
   // ── Shop open + hours check ────────────────────────────────────
-  // The intent was validated when the customer initiated payment, but the
-  // shop may have closed by the time the webhook/verify arrives. Reject the
-  // order creation so the payment enters a "refund needed" state rather than
-  // creating an order the restaurant cannot fulfil.
   const shopSettings = await Setting.findOne({ restaurantId })
     .select("shopOpen autoHoursEnabled openingTime closingTime")
     .lean();
@@ -94,33 +90,33 @@ async function createOrderFromIntent(intent) {
   if (!customer) {
     customer = await Customer.create({
       restaurantId,
-      name: intent.customer.name,
-      mobile: intent.customer.mobile,
+      name:    intent.customer.name,
+      mobile:  intent.customer.mobile,
       address: intent.customer.address || "",
     });
   }
 
-  // Create FlowUp Order using the snapshot from PaymentIntent
+  // Create FlowUp Order from the server-validated PaymentIntent snapshot
   let order;
   try {
     order = await Order.create({
       restaurantId,
-      orderNumber: generateOrderNumber(),
-      customerId: customer._id,
-      orderType: "DELIVERY",
-      tableNumber: null,
-      items: intent.items,
-      totalItems: intent.totalItems,
+      orderNumber:    generateOrderNumber(),
+      customerId:     customer._id,
+      orderType:      "DELIVERY",
+      tableNumber:    null,
+      items:          intent.items,
+      totalItems:     intent.totalItems,
       subtotalAmount: intent.subtotalAmount,
       deliveryCharge: intent.deliveryCharge,
-      totalAmount: intent.totalAmount,
-      note: intent.note || "",
-      address: intent.address || intent.customer.address || "",
+      totalAmount:    intent.totalAmount,
+      note:           intent.note || "",
+      address:        intent.address || intent.customer.address || "",
       ...(intent.deliveryLocation?.latitude ? { deliveryLocation: intent.deliveryLocation } : {}),
-      paymentMethod: "ONLINE",
-      paymentStatus: "PAID",
-      razorpayOrderId: intent.razorpayOrderId,
-      razorpayPaymentId: intent.razorpayPaymentId,
+      paymentMethod:      "ONLINE",
+      paymentStatus:      "PAID",
+      razorpayOrderId:    intent.razorpayOrderId,
+      razorpayPaymentId:  intent.razorpayPaymentId,
       ...(intent.idempotencyKey ? { idempotencyKey: intent.idempotencyKey } : {}),
     });
   } catch (err) {
@@ -138,28 +134,22 @@ async function createOrderFromIntent(intent) {
   }
 
   // Update customer stats
-  customer.totalOrders += 1;
-  customer.totalSpent += intent.totalAmount;
-  customer.lastOrderAt = new Date();
+  customer.totalOrders  += 1;
+  customer.totalSpent   += intent.totalAmount;
+  customer.lastOrderAt  = new Date();
   await customer.save();
 
   // Populate for socket emit
   const populated = await Order.findById(order._id).populate("customerId", "name mobile address");
-
-  // Emit new_order
   emitToRestaurant(restaurantId, "new_order", populated);
 
-  // ── Phase 18: WhatsApp PAYMENT_SUCCESS notification ─────────────
-  // Only on the fresh-create path (the retry safety-net above returns `existing`
-  // BEFORE reaching here, so a duplicate webhook/verify does not re-notify).
-  // Server-verified amount from the PaymentIntent snapshot — never client-supplied.
-  // Fire-and-forget; payment/order creation must succeed regardless of WhatsApp.
+  // WhatsApp: payment confirmed — fire-and-forget, never blocks order creation
   Setting.findOne({ restaurantId })
     .select("restaurantName whatsappNotificationsEnabled countryCode")
     .lean()
     .then(settings => {
       if (settings?.whatsappNotificationsEnabled === false) return;
-      const mobile = populated.customerId?.mobile;
+      const mobile         = populated.customerId?.mobile;
       const restaurantName = settings?.restaurantName || "FlowUp Restaurant";
       return sendOrderStatusWhatsApp({
         mobile,
@@ -167,19 +157,15 @@ async function createOrderFromIntent(intent) {
         logContext: {
           restaurantId,
           customerId: populated.customerId?._id,
-          orderId: populated._id,
+          orderId:    populated._id,
           countryCode: settings?.countryCode,
         },
         templateInput: {
           restaurantName,
           orderNumber: populated.orderNumber,
-          amount: Number(intent.totalAmount).toFixed(2),
+          amount:      Number(intent.totalAmount).toFixed(2),
         },
-        body: buildPaymentConfirmedMessage({
-          orderNumber: populated.orderNumber,
-          restaurantName,
-          grandTotal: intent.totalAmount,
-        }),
+        body:  buildPaymentConfirmedMessage({ orderNumber: populated.orderNumber, restaurantName, grandTotal: intent.totalAmount }),
         event: "payment_confirmed",
       });
     })
@@ -190,22 +176,25 @@ async function createOrderFromIntent(intent) {
 
 // ══════════════════════════════════════════════════════════════════
 // POST /api/payment/create-order
-// Validates order, stores PaymentIntent, creates Razorpay order
 // ══════════════════════════════════════════════════════════════════
 exports.createPaymentOrder = async (req, res) => {
   try {
-    const razorpay = getRazorpay();
-    if (!razorpay) {
-      return res.status(503).json({ success: false, message: "Online payment is not configured." });
-    }
-
     const restaurantId = req.restaurantId;
     if (!restaurantId) {
       return res.status(400).json({ success: false, message: "Restaurant context is required." });
     }
+
+    // ── Load per-restaurant Razorpay credentials ──────────────
+    // NEVER use process.env.RAZORPAY_* here — wrong account risk.
+    const razorpayResult = await getRazorpayForRestaurant(restaurantId);
+    if (!razorpayResult.ok) {
+      return res.status(503).json({ success: false, message: "Online payment is not configured for this restaurant." });
+    }
+    const { razorpay, keyId } = razorpayResult;
+
     const { orderType, customer, items, note, address, deliveryLocation, idempotencyKey } = req.body;
 
-    // ── Validate request ──────────────────────────────────────
+    // ── Request validation ────────────────────────────────────
     if (orderType !== "DELIVERY") {
       return res.status(400).json({ success: false, message: "Online payment is only for delivery orders." });
     }
@@ -219,55 +208,48 @@ exports.createPaymentOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: "Delivery address is required." });
     }
 
-    // ── Delivery location enforcement ─────────────────────────
     const locResult = validateDeliveryLocation(deliveryLocation);
     if (!locResult.valid) {
       return res.status(400).json({ success: false, message: locResult.message });
     }
 
-    // ── Validate restaurant setting ───────────────────────────
+    // ── Restaurant settings validation ────────────────────────
     const settings = await Setting.findOne({ restaurantId });
     if (settings?.shopOpen === false) {
       return res.status(403).json({ success: false, message: "Restaurant is currently closed." });
     }
-    // Online delivery must also be enabled for payment-first flow
     if (settings?.onlineDeliveryEnabled === false) {
-      return res.status(403).json({
-        success: false,
-        message: "Delivery is currently unavailable. Please choose Take Away or Dine In.",
-      });
+      return res.status(403).json({ success: false, message: "Delivery is currently unavailable. Please choose Take Away or Dine In." });
     }
     const mode = settings?.deliveryPaymentMode || "COD";
     if (mode === "COD") {
       return res.status(400).json({ success: false, message: "This restaurant only accepts Cash on Delivery." });
     }
 
-    // ── Idempotency: check existing intent ────────────────────
+    // ── Idempotency ───────────────────────────────────────────
     const safeKey = idempotencyKey ? String(idempotencyKey).trim().slice(0, 128) || null : null;
     if (safeKey) {
       const existing = await PaymentIntent.findOne({ restaurantId, idempotencyKey: safeKey, status: { $ne: "EXPIRED" } });
       if (existing) {
-        // If order was already created from this intent, return the order
         if (existing.status === "ORDER_CREATED" && existing.orderId) {
           const order = await Order.findById(existing.orderId).populate("customerId", "name mobile address");
           if (order) return res.status(200).json({ success: true, message: "Order already placed", data: withTrackingToken(order), alreadyPaid: true });
         }
-        // Return existing intent's Razorpay order for frontend to reopen checkout
         return res.status(200).json({
           success: true,
           razorpayOrderId: existing.razorpayOrderId,
-          amount: existing.totalAmount * 100,
+          amount:   existing.totalAmount * 100,
           currency: "INR",
-          keyId: process.env.RAZORPAY_KEY_ID,
+          keyId,          // ← this restaurant's Key ID
           intentId: existing._id,
           alreadyPaid: existing.status === "PAID",
         });
       }
     }
 
-    // ── Validate items + calculate amount SERVER-SIDE ──────────
-    let orderItems = [];
-    let totalItems = 0;
+    // ── Validate items + calculate amount server-side ─────────
+    let orderItems    = [];
+    let totalItems    = 0;
     let subtotalAmount = 0;
 
     for (const item of items) {
@@ -275,80 +257,69 @@ exports.createPaymentOrder = async (req, res) => {
         return res.status(400).json({ success: false, message: "Invalid item data." });
       }
       const menuItem = await Menu.findOne({ _id: item.menuId, restaurantId });
-      if (!menuItem) {
-        return res.status(404).json({ success: false, message: `Menu item not found: ${item.menuId}` });
-      }
-      if (!menuItem.isAvailable) {
-        return res.status(400).json({ success: false, message: `${menuItem.name} is currently unavailable.` });
-      }
+      if (!menuItem) return res.status(404).json({ success: false, message: `Menu item not found: ${item.menuId}` });
+      if (!menuItem.isAvailable) return res.status(400).json({ success: false, message: `${menuItem.name} is currently unavailable.` });
       if (menuItem.categoryId) {
         const cat = await Category.findOne({ _id: menuItem.categoryId, restaurantId }).select("isActive name");
-        if (cat && !cat.isActive) {
-          return res.status(400).json({ success: false, message: `"${cat.name}" category is unavailable.` });
-        }
+        if (cat && !cat.isActive) return res.status(400).json({ success: false, message: `"${cat.name}" category is unavailable.` });
       }
 
       const price = menuItem.discountedPrice || menuItem.price;
-
-      // Apply modifiers server-side — price from DB, never trusted from client
       let modifierExtra = 0;
       if (Array.isArray(item.modifiers) && item.modifiers.length > 0) {
         for (const modReq of item.modifiers) {
-          const dbMod = (menuItem.modifiers || []).find(
-            m => m._id.toString() === String(modReq.id) && m.isAvailable !== false
-          );
+          const dbMod = (menuItem.modifiers || []).find(m => m._id.toString() === String(modReq.id) && m.isAvailable !== false);
           if (dbMod) modifierExtra += dbMod.price;
         }
       }
 
       const unitPrice = price + modifierExtra;
-      const subtotal = unitPrice * item.quantity;
+      const subtotal  = unitPrice * item.quantity;
       orderItems.push({ menuId: menuItem._id, name: menuItem.name, image: menuItem.image, price: unitPrice, quantity: item.quantity, subtotal, itemNote: item.itemNote || "" });
-      totalItems += item.quantity;
+      totalItems     += item.quantity;
       subtotalAmount += subtotal;
     }
 
     const deliveryCharge = settings?.deliveryCharge > 0 ? settings.deliveryCharge : 0;
-    const totalAmount = subtotalAmount + deliveryCharge;
-    const amountInPaise = Math.round(totalAmount * 100);
+    const totalAmount    = subtotalAmount + deliveryCharge;
+    const amountInPaise  = Math.round(totalAmount * 100);
 
-    // ── Create Razorpay Order ─────────────────────────────────
+    // ── Create Razorpay order under THIS restaurant's account ─
     const rzpOrder = await razorpay.orders.create({
-      amount: amountInPaise,
+      amount:   amountInPaise,
       currency: "INR",
-      receipt: `flowup_${Date.now()}`,
+      receipt:  `flowup_${Date.now()}`,
     });
 
     // ── Store PaymentIntent ───────────────────────────────────
     const intent = await PaymentIntent.create({
       restaurantId,
-      status: "CREATED",
+      status:         "CREATED",
       razorpayOrderId: rzpOrder.id,
       idempotencyKey: safeKey,
-      orderType: "DELIVERY",
-      customer: { name: customer.name.trim(), mobile: customer.mobile.trim(), address: (address || customer.address || "").trim() },
-      items: orderItems,
+      orderType:      "DELIVERY",
+      customer:   { name: customer.name.trim(), mobile: customer.mobile.trim(), address: (address || customer.address || "").trim() },
+      items:          orderItems,
       totalItems,
       subtotalAmount,
       deliveryCharge,
       totalAmount,
-      note: note || "",
+      note:    note || "",
       address: (address || customer.address || "").trim(),
       ...(deliveryLocation?.latitude && deliveryLocation?.longitude ? { deliveryLocation } : {}),
       expiresAt: new Date(Date.now() + INTENT_EXPIRY_MS),
     });
 
     return res.status(201).json({
-      success: true,
+      success:        true,
       razorpayOrderId: rzpOrder.id,
-      amount: rzpOrder.amount,
-      currency: rzpOrder.currency,
-      keyId: process.env.RAZORPAY_KEY_ID,
-      intentId: intent._id,
+      amount:          rzpOrder.amount,
+      currency:        rzpOrder.currency,
+      keyId,           // ← this restaurant's Key ID (safe to return to frontend)
+      intentId:        intent._id,
     });
   } catch (error) {
     if (error.code === 11000) {
-      // Duplicate idempotencyKey — fetch and return existing
       return res.status(200).json({ success: true, message: "Payment intent already exists. Retry with existing Razorpay order." });
     }
     console.error("[Payment] createPaymentOrder error:", error.message);
@@ -358,7 +329,6 @@ exports.createPaymentOrder = async (req, res) => {
 
 // ══════════════════════════════════════════════════════════════════
 // POST /api/payment/verify-and-create-order
-// Frontend calls after Razorpay Checkout succeeds
 // ══════════════════════════════════════════════════════════════════
 exports.verifyAndCreateOrder = async (req, res) => {
   try {
@@ -368,9 +338,34 @@ exports.verifyAndCreateOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: "Payment verification details are required." });
     }
 
-    // ── Verify signature ──────────────────────────────────────
+    // ── Look up PaymentIntent first to get restaurantId ───────
+    // restaurantId MUST come from the stored PaymentIntent, never from req.body.
+    const intentForRestaurant = await PaymentIntent.findOne({ razorpayOrderId: razorpay_order_id })
+      .select("restaurantId status orderId")
+      .lean();
+
+    if (!intentForRestaurant) {
+      return res.status(400).json({ success: false, message: "Payment intent not found." });
+    }
+
+    // If already ORDER_CREATED, return the existing order immediately
+    if (intentForRestaurant.status === "ORDER_CREATED" && intentForRestaurant.orderId) {
+      const order = await Order.findById(intentForRestaurant.orderId).populate("customerId", "name mobile address");
+      if (order) return res.status(200).json({ success: true, message: "Order already placed", data: withTrackingToken(order) });
+    }
+
+    const restaurantId = intentForRestaurant.restaurantId;
+
+    // ── Load this restaurant's Key Secret for HMAC verification ─
+    const creds = await getRestaurantRazorpayConfig(restaurantId);
+    if (!creds.ok) {
+      console.error(`[Payment] verifyAndCreateOrder: credentials not available for restaurantId=${restaurantId}`);
+      return res.status(503).json({ success: false, message: "Payment credentials not available." });
+    }
+
+    // ── Verify Razorpay HMAC signature using restaurant's secret ─
     const expectedSig = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .createHmac("sha256", creds.keySecret)   // ← this restaurant's secret
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest("hex");
 
@@ -378,7 +373,7 @@ exports.verifyAndCreateOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: "Payment verification failed — invalid signature." });
     }
 
-    // ── Atomically transition PaymentIntent: CREATED → PAID → ORDER_CREATED ──
+    // ── Atomic PaymentIntent state transition ─────────────────
     const intent = await PaymentIntent.findOneAndUpdate(
       { razorpayOrderId: razorpay_order_id, status: { $in: ["CREATED", "PAID"] } },
       { $set: { status: "PAID", razorpayPaymentId: razorpay_payment_id } },
@@ -386,7 +381,6 @@ exports.verifyAndCreateOrder = async (req, res) => {
     );
 
     if (!intent) {
-      // Maybe already ORDER_CREATED by webhook — return existing order
       const completed = await PaymentIntent.findOne({ razorpayOrderId: razorpay_order_id, status: "ORDER_CREATED" });
       if (completed?.orderId) {
         const order = await Order.findById(completed.orderId).populate("customerId", "name mobile address");
@@ -395,10 +389,6 @@ exports.verifyAndCreateOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: "Payment intent not found or already processed." });
     }
 
-    // Check expiry (but don't reject — payment was verified)
-    // Even if technically expired, a verified payment should proceed.
-
-    // ── Create FlowUp Order (atomic transition to ORDER_CREATED) ──
     const orderResult = await PaymentIntent.findOneAndUpdate(
       { _id: intent._id, status: "PAID" },
       { $set: { status: "ORDER_CREATED" } },
@@ -406,7 +396,6 @@ exports.verifyAndCreateOrder = async (req, res) => {
     );
 
     if (!orderResult || orderResult.status !== "ORDER_CREATED") {
-      // Lost the race to webhook — return existing order
       const existing = await PaymentIntent.findById(intent._id);
       if (existing?.orderId) {
         const order = await Order.findById(existing.orderId).populate("customerId", "name mobile address");
@@ -415,25 +404,21 @@ exports.verifyAndCreateOrder = async (req, res) => {
       return res.status(409).json({ success: false, message: "Order already being created." });
     }
 
-    // We won the race — create the order
     let order;
     try {
       order = await createOrderFromIntent(orderResult);
     } catch (createErr) {
-      // Order creation failed — revert PaymentIntent to PAID so it can be retried
-      // (by webhook or next frontend request)
       await PaymentIntent.findByIdAndUpdate(orderResult._id, { $set: { status: "PAID" } });
       console.error("[Payment] Order creation failed after winning race:", createErr.message);
       return res.status(500).json({ success: false, message: "Order creation failed. Your payment is safe — please retry or contact the restaurant." });
     }
 
-    // Store order reference on intent
     await PaymentIntent.findByIdAndUpdate(orderResult._id, { orderId: order._id });
 
     return res.status(201).json({
       success: true,
       message: "Payment verified and order placed successfully.",
-      data: withTrackingToken(order),
+      data:    withTrackingToken(order),
     });
   } catch (error) {
     console.error("[Payment] verifyAndCreateOrder error:", error.message);
@@ -446,55 +431,98 @@ exports.verifyAndCreateOrder = async (req, res) => {
 // ══════════════════════════════════════════════════════════════════
 exports.razorpayWebhook = async (req, res) => {
   try {
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-    if (!webhookSecret) {
-      // Reject — never return 200 for an unverified webhook.
-      // Logging the absence of the secret is safe; never log the secret value itself.
-      console.error("[Webhook] RAZORPAY_WEBHOOK_SECRET is not configured — rejecting webhook request");
-      return res.status(400).json({ success: false, message: "Webhook verification is not configured." });
-    }
+    const signature   = req.headers["x-razorpay-signature"];
+    const bodyToVerify = req.rawBody;
 
-    // ── Verify webhook signature using RAW request body ───────
-    // Razorpay signs the exact bytes of the HTTP body. We must use
-    // req.rawBody (captured by Express verify option) — NOT JSON.stringify.
-    const signature = req.headers["x-razorpay-signature"];
     if (!signature) {
       console.warn("[Webhook] Missing X-Razorpay-Signature header");
       return res.status(400).json({ status: "missing signature" });
     }
-
-    const bodyToVerify = req.rawBody;
     if (!bodyToVerify) {
       console.warn("[Webhook] Raw body missing — cannot verify signature");
       return res.status(400).json({ status: "raw body missing" });
     }
 
+    // ── Extract Razorpay order ID from the raw body ───────────
+    // We need restaurantId to load the correct webhook secret.
+    // Parse body carefully — only to extract the Razorpay order id.
+    let parsedBody;
+    try {
+      parsedBody = req.body; // already parsed by express.json middleware
+    } catch {
+      return res.status(400).json({ status: "invalid body" });
+    }
+
+    const event   = parsedBody?.event;
+    const payload = parsedBody?.payload;
+
+    // Extract the Razorpay order ID depending on event type
+    let razorpayOrderId = null;
+    if (event === "payment.captured" || event === "payment.failed") {
+      razorpayOrderId = payload?.payment?.entity?.order_id || null;
+    } else if (event === "refund.created" || event === "refund.processed") {
+      // For refund events, look up by payment_id
+      razorpayOrderId = null; // handled separately below
+    }
+
+    // ── Determine restaurantId from stored PaymentIntent ──────
+    let webhookSecret = null;
+    let restaurantId  = null;
+
+    if (razorpayOrderId) {
+      const intent = await PaymentIntent.findOne({ razorpayOrderId })
+        .select("restaurantId")
+        .lean();
+      if (intent) {
+        restaurantId = intent.restaurantId;
+        const creds = await getRestaurantRazorpayConfig(restaurantId, { requireWebhookSecret: true });
+        if (creds.ok) {
+          webhookSecret = creds.webhookSecret;
+        }
+      }
+    }
+
+    // For refund events where we don't have an order ID in the payload,
+    // try to look up by payment ID
+    if (!webhookSecret && (event === "refund.created" || event === "refund.processed")) {
+      const paymentId = payload?.refund?.entity?.payment_id;
+      if (paymentId) {
+        const order = await Order.findOne({ razorpayPaymentId: paymentId }).select("restaurantId").lean();
+        if (order) {
+          restaurantId = order.restaurantId;
+          const creds = await getRestaurantRazorpayConfig(restaurantId, { requireWebhookSecret: true });
+          if (creds.ok) webhookSecret = creds.webhookSecret;
+        }
+      }
+    }
+
+    if (!webhookSecret) {
+      console.error("[Webhook] No webhook secret found for this event — rejecting.");
+      return res.status(400).json({ status: "webhook not configured" });
+    }
+
+    // ── Verify signature using this restaurant's webhook secret ─
+    // Uses the original raw body — do NOT re-serialize JSON.
     const expected = crypto
       .createHmac("sha256", webhookSecret)
       .update(bodyToVerify)
       .digest("hex");
 
     if (expected !== signature) {
-      console.warn("[Webhook] Signature verification FAILED");
+      console.warn(`[Webhook] Signature verification FAILED for restaurantId=${restaurantId}`);
       return res.status(400).json({ status: "invalid signature" });
     }
 
-    console.log(`[Webhook] ✓ Signature verified — event: ${req.body.event}`);
-
-    const event = req.body.event;
-    const payload = req.body.payload;
+    console.log(`[Webhook] ✓ Signature verified — event: ${event}, restaurantId: ${restaurantId}`);
 
     // ── payment.captured ──────────────────────────────────────
     if (event === "payment.captured") {
-      const payment = payload?.payment?.entity;
+      const payment          = payload?.payment?.entity;
       if (!payment) return res.status(200).json({ status: "ok" });
 
-      const razorpayOrderId   = payment.order_id;
       const razorpayPaymentId = payment.id;
-
       console.log(`[Webhook] payment.captured — orderId: ${razorpayOrderId}, paymentId: ${razorpayPaymentId}`);
 
-      // Atomically transition: CREATED → PAID
       const intent = await PaymentIntent.findOneAndUpdate(
         { razorpayOrderId, status: { $in: ["CREATED", "PAID"] } },
         { $set: { status: "PAID", razorpayPaymentId } },
@@ -508,7 +536,6 @@ exports.razorpayWebhook = async (req, res) => {
 
       console.log(`[Webhook] PaymentIntent ${intent._id} transitioned to PAID`);
 
-      // Atomically transition: PAID → ORDER_CREATED
       const transitioned = await PaymentIntent.findOneAndUpdate(
         { _id: intent._id, status: "PAID" },
         { $set: { status: "ORDER_CREATED" } },
@@ -520,13 +547,11 @@ exports.razorpayWebhook = async (req, res) => {
         return res.status(200).json({ status: "race_lost_ok" });
       }
 
-      // Create FlowUp Order
       try {
         const order = await createOrderFromIntent(transitioned);
         await PaymentIntent.findByIdAndUpdate(transitioned._id, { orderId: order._id });
         console.log(`[Webhook] ✓ Order ${order.orderNumber} created from webhook for payment ${razorpayPaymentId}`);
       } catch (orderErr) {
-        // Revert status so it can be retried
         await PaymentIntent.findByIdAndUpdate(transitioned._id, { $set: { status: "PAID" } });
         console.error(`[Webhook] Order creation failed for payment ${razorpayPaymentId}:`, orderErr.message);
       }
@@ -549,10 +574,10 @@ exports.razorpayWebhook = async (req, res) => {
       if (refund?.payment_id) {
         const order = await Order.findOne({ razorpayPaymentId: refund.payment_id });
         if (order && order.paymentStatus !== "REFUNDED") {
-          order.paymentStatus = "REFUNDED";
-          order.refundStatus = "PROCESSED";
-          order.refundId = order.refundId || refund.id;
-          order.refundAmount = (refund.amount || 0) / 100; // paise → rupees
+          order.paymentStatus     = "REFUNDED";
+          order.refundStatus      = "PROCESSED";
+          order.refundId          = order.refundId || refund.id;
+          order.refundAmount      = (refund.amount || 0) / 100;
           order.refundProcessedAt = new Date();
           await order.save();
           console.log(`[Webhook] Refund ${refund.id} confirmed for order ${order.orderNumber}`);
@@ -573,6 +598,7 @@ exports.razorpayWebhook = async (req, res) => {
 
 // ══════════════════════════════════════════════════════════════════
 // GET /api/payment/config
+// Returns safe frontend information only — never secrets.
 // ══════════════════════════════════════════════════════════════════
 exports.getPaymentConfig = async (req, res) => {
   try {
@@ -580,14 +606,23 @@ exports.getPaymentConfig = async (req, res) => {
     if (!restaurantId) {
       return res.status(400).json({ success: false, message: "restaurantId is required." });
     }
-    const settings = await Setting.findOne({ restaurantId }).select("deliveryPaymentMode");
-    const keyId = process.env.RAZORPAY_KEY_ID || "";
-    const mode = settings?.deliveryPaymentMode || "COD";
+
+    const settings = await Setting.findOne({ restaurantId })
+      .select("deliveryPaymentMode razorpayKeyId razorpayKeySecretEncrypted")
+      .lean();
+
+    const mode        = settings?.deliveryPaymentMode || "COD";
+    const hasKeyId    = !!settings?.razorpayKeyId;
+    const hasSecret   = !!settings?.razorpayKeySecretEncrypted;
+    // Online payment is available only when the restaurant has credentials AND
+    // their deliveryPaymentMode allows online payment.
+    const onlineAvail = hasKeyId && hasSecret && mode !== "COD";
 
     return res.status(200).json({
-      success: true,
+      success:             true,
       deliveryPaymentMode: mode,
-      razorpayKeyId: mode !== "COD" ? keyId : "",
+      razorpayKeyId:       onlineAvail ? (settings?.razorpayKeyId || "") : "",
+      onlinePaymentEnabled: onlineAvail,
     });
   } catch (error) {
     console.error("[Payment] getPaymentConfig error:", error.message);
@@ -596,24 +631,28 @@ exports.getPaymentConfig = async (req, res) => {
 };
 
 // ══════════════════════════════════════════════════════════════════
-// POST /api/payment/refund/:orderId — Admin refund
+// POST /api/payment/refund/:orderId — Admin retry refund
 // ══════════════════════════════════════════════════════════════════
 exports.refundPayment = async (req, res) => {
   try {
-    const razorpay = getRazorpay();
-    if (!razorpay) return res.status(503).json({ success: false, message: "Payment gateway not configured." });
-
     const restaurantId = req.user.restaurantId;
-    const { orderId } = req.params;
+    const { orderId }  = req.params;
+
+    // ── Load this restaurant's Razorpay credentials ───────────
+    const razorpayResult = await getRazorpayForRestaurant(restaurantId);
+    if (!razorpayResult.ok) {
+      return res.status(503).json({ success: false, message: "Payment gateway not configured for this restaurant." });
+    }
+    const { razorpay } = razorpayResult;
 
     // Atomic lock: only transition FAILED → PROCESSING (retry scenario)
     const locked = await Order.findOneAndUpdate(
       {
-        _id: orderId,
+        _id:               orderId,
         restaurantId,
-        paymentMethod: "ONLINE",
-        paymentStatus: "PAID",
-        refundStatus: "FAILED",
+        paymentMethod:     "ONLINE",
+        paymentStatus:     "PAID",
+        refundStatus:      "FAILED",
         razorpayPaymentId: { $exists: true, $ne: null },
       },
       { $set: { refundStatus: "PROCESSING", refundInitiatedAt: new Date(), refundFailureReason: null } },
@@ -621,30 +660,28 @@ exports.refundPayment = async (req, res) => {
     );
 
     if (!locked) {
-      // Check why lock failed
       const order = await Order.findOne({ _id: orderId, restaurantId });
-      if (!order) return res.status(404).json({ success: false, message: "Order not found." });
-      if (order.paymentMethod !== "ONLINE") return res.status(400).json({ success: false, message: "Only online-paid orders can be refunded." });
+      if (!order)                                             return res.status(404).json({ success: false, message: "Order not found." });
+      if (order.paymentMethod !== "ONLINE")                  return res.status(400).json({ success: false, message: "Only online-paid orders can be refunded." });
       if (order.refundStatus === "PROCESSED" || order.paymentStatus === "REFUNDED") return res.status(400).json({ success: false, message: "Already refunded." });
-      if (order.refundStatus === "PROCESSING") return res.status(409).json({ success: false, message: "Refund is already being processed." });
-      if (order.paymentStatus !== "PAID") return res.status(400).json({ success: false, message: "Payment is not in PAID status." });
+      if (order.refundStatus === "PROCESSING")               return res.status(409).json({ success: false, message: "Refund is already being processed." });
+      if (order.paymentStatus !== "PAID")                    return res.status(400).json({ success: false, message: "Payment is not in PAID status." });
       return res.status(400).json({ success: false, message: "Refund is not in a retryable state." });
     }
 
-    // We have the lock — call Razorpay
     try {
       const refund = await razorpay.payments.refund(locked.razorpayPaymentId, {
         amount: Math.round(locked.totalAmount * 100),
-        notes: { reason: "Admin retry refund", flowup_order: locked.orderNumber, restaurant: restaurantId },
+        notes:  { reason: "Admin retry refund", flowup_order: locked.orderNumber, restaurant: restaurantId },
       });
 
       await Order.findByIdAndUpdate(locked._id, {
         $set: {
-          refundStatus: "PROCESSED",
-          refundId: refund.id,
-          refundAmount: locked.totalAmount,
+          refundStatus:      "PROCESSED",
+          refundId:          refund.id,
+          refundAmount:      locked.totalAmount,
           refundProcessedAt: new Date(),
-          paymentStatus: "REFUNDED",
+          paymentStatus:     "REFUNDED",
         },
       });
 

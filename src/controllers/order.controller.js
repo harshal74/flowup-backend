@@ -740,17 +740,16 @@ const rejectOrder = async (req, res) => {
         return res.status(409).json({ success: false, message: "Cannot process refund in current state." });
       }
 
-      // We have the lock — call Razorpay
-      const Razorpay = require("razorpay");
-      const keyId = process.env.RAZORPAY_KEY_ID;
-      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+      // We have the lock — call Razorpay using THIS restaurant's credentials
+      const { getRazorpayForRestaurant } = require("../services/razorpayCredentials.service");
+      const razorpayResult = await getRazorpayForRestaurant(restaurantId);
 
-      if (!keyId || !keySecret) {
-        // No gateway configured — mark FAILED, reject order
+      if (!razorpayResult.ok) {
+        // No credentials configured — mark FAILED, reject order
         await Order.findByIdAndUpdate(locked._id, {
           $set: {
             refundStatus: "FAILED",
-            refundFailureReason: "Payment gateway credentials not configured",
+            refundFailureReason: "Payment gateway credentials not configured for this restaurant",
             status: "REJECTED",
             rejectedAt: new Date(),
             rejectionReason: reason,
@@ -761,17 +760,17 @@ const rejectOrder = async (req, res) => {
           orderId: updated._id, status: "REJECTED", rejectedAt: updated.rejectedAt,
           rejectionReason: reason, paymentStatus: updated.paymentStatus, refundStatus: updated.refundStatus,
         });
-        // ── WhatsApp: rejected ──────────────────────────────────
         _notifyRejected(restaurantId, updated, reason);
         return res.status(200).json({
           success: true,
-          message: "Order rejected. Refund could not be processed (gateway not configured).",
+          message: "Order rejected. Refund could not be processed (payment gateway not configured).",
           data: updated, refundFailed: true,
         });
       }
 
+      const razorpay = razorpayResult.razorpay;
+
       try {
-        const razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
         const refundAmountPaise = Math.round(locked.totalAmount * 100);
 
         const refund = await razorpay.payments.refund(locked.razorpayPaymentId, {

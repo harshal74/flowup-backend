@@ -253,6 +253,27 @@ const settingSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+
+    // ── Per-restaurant Razorpay credentials (managed by SUPER_ADMIN only) ──
+    // razorpayKeyId is not a secret — it is returned to the customer frontend
+    // to initialise Razorpay Checkout.
+    // razorpayKeySecretEncrypted and razorpayWebhookSecretEncrypted are AES-256-GCM
+    // ciphertext produced by backend/src/utils/encrypt.js using RAZORPAY_CREDS_ENC_KEY.
+    // NEVER return the encrypted or decrypted secrets from any API.
+    // A null value means the restaurant has not configured online payment.
+    razorpayKeyId: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    razorpayKeySecretEncrypted: {
+      type: String,
+      default: null,
+    },
+    razorpayWebhookSecretEncrypted: {
+      type: String,
+      default: null,
+    },
   },
   {
     timestamps: true,

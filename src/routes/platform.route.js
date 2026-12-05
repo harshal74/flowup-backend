@@ -12,6 +12,7 @@ const {
   updateSlug,
   setExpiry,
   resetAdminPassword,
+  updateRazorpayConfig,
 } = require("../controllers/platform.controller");
 const {
   getLoginActivity,
@@ -55,6 +56,7 @@ router.patch("/restaurants/:restaurantId/slug",         updateSlug);
 router.patch("/restaurants/:restaurantId/expiry",       setExpiry);
 router.patch("/restaurants/:restaurantId/subscription", updateSubscriptionAmount);
 router.patch("/restaurants/:restaurantId/admin/reset-password", resetAdminPassword);
+router.patch("/restaurants/:restaurantId/razorpay",             updateRazorpayConfig);
 
 // Finance — platform money management (SUPER_ADMIN only)
 router.get("/finance/summary",                  getFinanceSummary);
