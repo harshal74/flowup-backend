@@ -378,7 +378,7 @@ async function settlePaidBill(req, restaurantId, bill) {
     (async () => {
       try {
         const LoyaltyPoints = require("../models/LoyaltyPoints");
-        const paidOrders = await Order.find({ _id: { $in: bill.orderIds } }).lean();
+        const paidOrders = await Order.find({ _id: { $in: bill.orderIds }, restaurantId }).lean();
         for (const order of paidOrders) {
           if (!order.customerId) continue;
           const points = Math.floor((order.totalAmount || 0) / 100);
