@@ -15,7 +15,7 @@ const getSettings = async (req, res) => {
     }
 
     const settings = await Setting.findOne({ restaurantId })
-      .select("-subscriptionAmount -suspendedBy -deletedAt");
+      .select("-subscriptionAmount -suspendedBy -deletedAt -razorpayKeySecretEncrypted -razorpayWebhookSecretEncrypted");
 
     if (!settings) {
       return res.status(404).json({ success: false, message: "Settings not found" });
