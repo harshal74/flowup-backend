@@ -373,6 +373,35 @@ async function settlePaidBill(req, restaurantId, bill) {
       paymentStatus: "PAID",
     });
 
+    // ── Loyalty auto-earn: 1 pt per ₹100 on each order that was just paid ──
+    // Fire-and-forget — loyalty failure must NEVER fail a billing operation.
+    (async () => {
+      try {
+        const LoyaltyPoints = require("../models/LoyaltyPoints");
+        const paidOrders = await Order.find({ _id: { $in: bill.orderIds } }).lean();
+        for (const order of paidOrders) {
+          if (!order.customerId) continue;
+          const points = Math.floor((order.totalAmount || 0) / 100);
+          if (points < 1) continue;
+          // Atomic earn — idempotent via $not/$elemMatch guard
+          await LoyaltyPoints.findOneAndUpdate(
+            {
+              restaurantId,
+              customerId: order.customerId,
+              transactions: { $not: { $elemMatch: { orderId: order._id, type: "EARN" } } },
+            },
+            {
+              $inc: { balance: points, lifetimeEarned: points },
+              $push: { transactions: { type: "EARN", points, orderId: order._id, note: "Order #" + order.orderNumber } },
+            },
+            { upsert: true, new: true }
+          ).catch(() => {}); // E11000 on race = already earned, safe to ignore
+        }
+      } catch (err) {
+        console.error("[Loyalty] auto-earn error:", err.message);
+      }
+    })();
+
     // ── Check for remaining unpaid eligible orders at the same table ──
     // Eligible = COMPLETED + paymentStatus PENDING + no billId + same table + not just-paid
     let remainingOrders = [];

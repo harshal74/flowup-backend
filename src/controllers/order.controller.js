@@ -889,6 +889,14 @@ const updateOrderStatus = async (req, res) => {
       return res.status(404).json({ success: false, message: "Order not found" });
     }
 
+    // Guard: cannot modify a closed order
+    if (order.status === "COMPLETED" || order.status === "REJECTED" || order.status === "CANCELLED") {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot modify a ${order.status.toLowerCase()} order.`,
+      });
+    }
+
     // FIX H1: TAKE_AWAY and DINE_IN orders must never enter OUT_FOR_DELIVERY.
     // Only DELIVERY orders can be dispatched.
     if (status === "OUT_FOR_DELIVERY" && order.orderType !== "DELIVERY") {
