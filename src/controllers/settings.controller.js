@@ -216,14 +216,15 @@ const updateSettings = async (req, res) => {
   }
 };
 
-// Open Shop
+// Open Shop — manual override always disables autoHoursEnabled
+// so the cron does not immediately undo the admin's decision.
 const openShop = async (req, res) => {
   try {
     const restaurantId = req.user.restaurantId;
 
     const settings = await Setting.findOneAndUpdate(
       { restaurantId },
-      { shopOpen: true },
+      { shopOpen: true, autoHoursEnabled: false },
       { returnDocument: 'after' }
     );
 
@@ -248,14 +249,15 @@ const openShop = async (req, res) => {
   }
 };
 
-// Close Shop
+// Close Shop — manual override always disables autoHoursEnabled
+// so the cron does not immediately undo the admin's decision.
 const closeShop = async (req, res) => {
   try {
     const restaurantId = req.user.restaurantId;
 
     const settings = await Setting.findOneAndUpdate(
       { restaurantId },
-      { shopOpen: false },
+      { shopOpen: false, autoHoursEnabled: false },
       { returnDocument: 'after' }
     );
 
