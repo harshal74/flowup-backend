@@ -255,12 +255,7 @@ const closeShop = async (req, res) => {
 
     const settings = await Setting.findOneAndUpdate(
       { restaurantId },
-      {
-        shopOpen: false,
-        // When admin manually closes the shop, disable auto-hours so the cron
-        // does not reopen it automatically within the next 60 seconds.
-        autoHoursEnabled: false,
-      },
+      { shopOpen: false },
       { returnDocument: 'after' }
     );
 
