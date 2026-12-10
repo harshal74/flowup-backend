@@ -3,6 +3,7 @@ const Order            = require("../models/Order");
 const TableReservation = require("../models/TableReservation");
 const { isSupportedCountry } = require("../utils/phoneE164");
 const { ensureTablesForRestaurant } = require("../services/table.service");
+const { deleteR2ImageIfOwned } = require("../services/r2.service");
 
 // Get Settings
 const getSettings = async (req, res) => {
@@ -177,6 +178,10 @@ const updateSettings = async (req, res) => {
       allowedUpdates.totalTables = req.body.totalTables;
     }
 
+    // ── Fetch current logo before update (for R2 cleanup) ───────
+    const currentSettings = await Setting.findOne({ restaurantId }).select("restaurantLogo").lean();
+    const oldLogo = currentSettings?.restaurantLogo || "";
+
     const settings = await Setting.findOneAndUpdate(
       { restaurantId },
       { ...allowedUpdates, restaurantId },
@@ -191,6 +196,15 @@ const updateSettings = async (req, res) => {
       } catch (syncErr) {
         console.error("[Tables] sync after settings update failed:", syncErr.message);
       }
+    }
+
+    // ── R2 cleanup: delete old logo if the logo URL changed ──────
+    if (
+      allowedUpdates.restaurantLogo !== undefined &&
+      oldLogo &&
+      allowedUpdates.restaurantLogo !== oldLogo
+    ) {
+      deleteR2ImageIfOwned(oldLogo, restaurantId).catch(() => {});
     }
 
     // ── FIX: Strip platform-private fields before returning to restaurant admin ──

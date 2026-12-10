@@ -28,6 +28,7 @@ const tableCleanRoutes            = require("./routes/tableClean.route");
 const staffTableOrderRoutes       = require("./routes/staffTableOrder.route");
 const tableRoutes                 = require("./routes/table.route");
 const orderTrackingRoutes         = require("./routes/orderTracking.route");
+const uploadRoutes                = require("./routes/upload.route");
 
 const app = express();
 
@@ -128,6 +129,7 @@ app.use("/api/public/tables",              tableRoutes.publicRouter);
 app.use("/api/public/orders",              orderTrackingRoutes);
 app.use("/api/feedback",                   require("./routes/feedback.route"));
 app.use("/api/loyalty",                    require("./routes/loyalty.route"));
+app.use("/api/upload",                     uploadRoutes);
 
 // ── 404 handler for unknown API routes ────────────────────────────
 app.use("/api/{*path}", (req, res) => {

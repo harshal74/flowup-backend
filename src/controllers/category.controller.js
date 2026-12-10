@@ -1,5 +1,6 @@
 const Category = require("../models/Category");
 const mongoose = require("mongoose");
+const { deleteR2ImageIfOwned } = require("../services/r2.service");
 
 function isValidId(id) {
   return mongoose.Types.ObjectId.isValid(id);
@@ -118,6 +119,11 @@ const updateCategory = async (req, res) => {
       { returnDocument: 'after', runValidators: true }
     );
 
+    // ── R2 cleanup: delete old image if the image URL changed ────
+    if (image !== undefined && category.image && image !== category.image) {
+      deleteR2ImageIfOwned(category.image, restaurantId).catch(() => {});
+    }
+
     return res.status(200).json({ success: true, message: "Category updated successfully", data: updatedCategory });
   } catch (error) {
     console.error("Update Category Error:", error);
@@ -136,6 +142,11 @@ const deleteCategory = async (req, res) => {
 
     if (!deleted) {
       return res.status(404).json({ success: false, message: "Category not found" });
+    }
+
+    // ── R2 cleanup: delete the image object if it was an R2 URL ─
+    if (deleted.image) {
+      deleteR2ImageIfOwned(deleted.image, restaurantId).catch(() => {});
     }
 
     return res.status(200).json({ success: true, message: "Category deleted successfully" });

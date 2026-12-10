@@ -8,6 +8,7 @@ const {
   recordStaffLoginFailed,
 } = require("../services/loginActivityService");
 const { emitToRestaurant } = require("../socket");
+const { deleteR2ImageIfOwned } = require("../services/r2.service");
 
 const EMAIL_RE  = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const { isValidMobile, normalizeMobile, MOBILE_ERROR_MESSAGE } = require("../utils/validateMobile");
@@ -346,6 +347,16 @@ exports.updateProfile = async (req, res) => {
 
     if (!updated) {
       return res.status(404).json({ success: false, message: "Staff not found" });
+    }
+
+    // ── R2 cleanup: delete old profile image if the URL changed ─
+    const oldImage = req.staff.profileImage;
+    if (
+      profileImage !== undefined &&
+      oldImage &&
+      profileImage !== oldImage
+    ) {
+      deleteR2ImageIfOwned(oldImage, req.staff.restaurantId).catch(() => {});
     }
 
     return res.status(200).json({ success: true, message: "Profile updated", data: updated });

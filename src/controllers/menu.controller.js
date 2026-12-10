@@ -2,6 +2,7 @@ const Menu     = require("../models/Menu");
 const Category = require("../models/Category");
 const mongoose = require("mongoose");
 const { logAdminActivity } = require("../services/staffActivityService");
+const { deleteR2ImageIfOwned } = require("../services/r2.service");
 
 // Helper: validate ObjectId and return 400 if invalid
 function badId(id, res) {
@@ -279,6 +280,13 @@ const updateMenu = async (req, res) => {
       { returnDocument: 'after', runValidators: true }
     );
 
+    // ── R2 cleanup: delete old image if the image URL changed ────
+    // Only fires when image is being updated AND was an R2 URL.
+    // Runs after DB update succeeds — never before.
+    if (image !== undefined && menu.image && image !== menu.image) {
+      deleteR2ImageIfOwned(menu.image, restaurantId).catch(() => {});
+    }
+
     logAdminActivity({ admin: req.user, action: "Updated Menu Item", entityType: "Menu", entityId: updatedMenu?._id, newValue: updatedMenu?.name, req }).catch(() => {});
     return res.status(200).json({ success: true, message: "Menu updated successfully", data: updatedMenu });
   } catch (error) {
@@ -296,6 +304,11 @@ const deleteMenu = async (req, res) => {
 
     if (!deleted) {
       return res.status(404).json({ success: false, message: "Menu item not found" });
+    }
+
+    // ── R2 cleanup: delete the image object if it was an R2 URL ─
+    if (deleted.image) {
+      deleteR2ImageIfOwned(deleted.image, restaurantId).catch(() => {});
     }
 
     logAdminActivity({ admin: req.user, action: "Deleted Menu Item", entityType: "Menu", entityId: deleted._id, oldValue: deleted.name, req }).catch(() => {});
