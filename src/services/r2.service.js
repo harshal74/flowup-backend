@@ -132,7 +132,13 @@ async function deleteFromR2(key) {
 async function deleteR2ImageIfOwned(url, restaurantId) {
   if (!url || typeof url !== "string") return;
 
-  const base = env.r2PublicBaseUrl;
+  // Skip silently when R2 is not configured — there is nothing to clean
+  // up, and attempting deletion would only produce misleading
+  // "not configured" errors in the logs.
+  const { r2AccountId, r2AccessKeyId, r2SecretAccessKey, r2BucketName, r2PublicBaseUrl } = env;
+  if (!r2AccountId || !r2AccessKeyId || !r2SecretAccessKey || !r2BucketName) return;
+
+  const base = r2PublicBaseUrl;
   if (!base) return; // R2 not configured — nothing to clean up
 
   // Only act on URLs belonging to our R2 domain

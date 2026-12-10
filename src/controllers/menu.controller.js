@@ -4,6 +4,41 @@ const mongoose = require("mongoose");
 const { logAdminActivity } = require("../services/staffActivityService");
 const { deleteR2ImageIfOwned } = require("../services/r2.service");
 
+// ── R2 cleanup with shared-reference protection ──────────────────
+// Deletes the old R2 image ONLY when no other Menu (or Category)
+// document still references the same URL. The same R2 URL can be
+// manually pasted into multiple items via the URL fallback, so deleting
+// it while another document references it would break that image.
+//
+// excludeMenuId: the document being updated/deleted — references from
+// the document itself never count.
+//
+// Never rejects: cleanup must not fail the enclosing (already
+// successful) database operation. On any error the deletion is skipped
+// (an orphaned object is recoverable; a broken live image is not).
+async function cleanupMenuImageSafe(restaurantId, imageUrl, excludeMenuId) {
+  try {
+    if (!imageUrl) return;
+
+    const menuRefs = await Menu.countDocuments({
+      restaurantId,
+      image: imageUrl,
+      ...(excludeMenuId ? { _id: { $ne: excludeMenuId } } : {}),
+    });
+    if (menuRefs > 0) return; // still referenced by another menu item
+
+    const categoryRefs = await Category.countDocuments({
+      restaurantId,
+      image: imageUrl,
+    });
+    if (categoryRefs > 0) return; // still referenced by a category
+
+    await deleteR2ImageIfOwned(imageUrl, restaurantId);
+  } catch (err) {
+    console.error("[R2] menu image cleanup skipped:", err.message || err);
+  }
+}
+
 // Helper: validate ObjectId and return 400 if invalid
 function badId(id, res) {
   if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -282,9 +317,10 @@ const updateMenu = async (req, res) => {
 
     // ── R2 cleanup: delete old image if the image URL changed ────
     // Only fires when image is being updated AND was an R2 URL.
-    // Runs after DB update succeeds — never before.
+    // Runs after DB update succeeds — never before. Skips deletion
+    // when any other Menu/Category document still references the URL.
     if (image !== undefined && menu.image && image !== menu.image) {
-      deleteR2ImageIfOwned(menu.image, restaurantId).catch(() => {});
+      cleanupMenuImageSafe(restaurantId, menu.image, req.params.id);
     }
 
     logAdminActivity({ admin: req.user, action: "Updated Menu Item", entityType: "Menu", entityId: updatedMenu?._id, newValue: updatedMenu?.name, req }).catch(() => {});
@@ -307,8 +343,10 @@ const deleteMenu = async (req, res) => {
     }
 
     // ── R2 cleanup: delete the image object if it was an R2 URL ─
+    // Skips deletion when any other Menu/Category document still
+    // references the same URL.
     if (deleted.image) {
-      deleteR2ImageIfOwned(deleted.image, restaurantId).catch(() => {});
+      cleanupMenuImageSafe(restaurantId, deleted.image, deleted._id);
     }
 
     logAdminActivity({ admin: req.user, action: "Deleted Menu Item", entityType: "Menu", entityId: deleted._id, oldValue: deleted.name, req }).catch(() => {});

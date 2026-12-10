@@ -31,10 +31,24 @@ const ADMIN_IMAGE_TYPES = new Set(["menu", "category", "logo"]);
 const STAFF_IMAGE_TYPES = new Set(["staff"]);
 const ALL_IMAGE_TYPES   = new Set([...ADMIN_IMAGE_TYPES, ...STAFF_IMAGE_TYPES]);
 
+// ── Entity ID validation ──────────────────────────────────────────
+// entityId is client-supplied on the admin route and is inserted into
+// the R2 object key. Only safe characters and a bounded length are
+// accepted; anything else falls back to a server-generated UUID.
+// Blocks slashes, traversal sequences, whitespace, arbitrary Unicode
+// and oversized values.
+const ENTITY_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
 // ── Sharp processing config ───────────────────────────────────────
+// limitInputPixels: 40 MP (e.g. 8000x5000) — far above any real food
+// photo, blocks decompression bombs that pass the 5 MB compressed limit.
+// failOn: 'error' — reject files with any decoder-level error instead
+// of processing partially corrupt images.
 const SHARP_OPTIONS = {
-  maxWidth: 1200,
-  quality:  80,
+  maxWidth:        1200,
+  quality:         80,
+  limitInputPixels: 40_000_000,
+  failOn:          "error",
 };
 
 // ── Upload handler ────────────────────────────────────────────────
@@ -101,20 +115,24 @@ const uploadImage = async (req, res) => {
     }
 
     // ── 6. Resolve entity ID ────────────────────────────────────
-    // Use provided entityId when available; fall back to a new UUID.
-    // For staff uploads, the entity is the staff member themselves.
+    // Use the client-provided entityId only when it passes strict
+    // format validation; otherwise generate a server-side UUID.
+    // Staff uploads always use the authenticated staff member's own ID.
     let resolvedEntityId;
     if (isStaffRequest) {
-      // Always use the authenticated staff member's own ID
       resolvedEntityId = String(req.staff._id);
     } else {
-      resolvedEntityId = (entityId && String(entityId).trim()) || uuidv4();
+      const candidate = typeof entityId === "string" ? entityId.trim() : "";
+      resolvedEntityId = ENTITY_ID_RE.test(candidate) ? candidate : uuidv4();
     }
 
     // ── 7. Process image with Sharp ─────────────────────────────
     let processedBuffer;
     try {
-      processedBuffer = await sharp(req.file.buffer)
+      processedBuffer = await sharp(req.file.buffer, {
+        limitInputPixels: SHARP_OPTIONS.limitInputPixels,
+        failOn:           SHARP_OPTIONS.failOn,
+      })
         .resize({
           width:               SHARP_OPTIONS.maxWidth,
           withoutEnlargement:  true, // never upscale smaller images
@@ -123,6 +141,14 @@ const uploadImage = async (req, res) => {
         .webp({ quality: SHARP_OPTIONS.quality })
         .toBuffer();
     } catch (sharpErr) {
+      // Pixel-limit violations get a specific, actionable message.
+      if (sharpErr.message && sharpErr.message.includes("pixel limit")) {
+        return res.status(400).json({
+          success: false,
+          message: "Image dimensions are too large. Maximum supported size is 40 megapixels.",
+        });
+      }
+      // Any other decoder failure — generic message, no internals leaked.
       console.error("[Upload] Sharp processing error:", sharpErr.message);
       return res.status(400).json({
         success: false,

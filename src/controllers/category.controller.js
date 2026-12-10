@@ -1,6 +1,38 @@
 const Category = require("../models/Category");
+const Menu     = require("../models/Menu");
 const mongoose = require("mongoose");
 const { deleteR2ImageIfOwned } = require("../services/r2.service");
+
+// ── R2 cleanup with shared-reference protection ──────────────────
+// Deletes the old R2 image ONLY when no other Category (or Menu)
+// document still references the same URL. The same R2 URL can be
+// manually pasted into multiple entities via the URL fallback.
+//
+// excludeCategoryId: the document being updated/deleted.
+// Never rejects: cleanup must not fail the enclosing (already
+// successful) database operation.
+async function cleanupCategoryImageSafe(restaurantId, imageUrl, excludeCategoryId) {
+  try {
+    if (!imageUrl) return;
+
+    const categoryRefs = await Category.countDocuments({
+      restaurantId,
+      image: imageUrl,
+      ...(excludeCategoryId ? { _id: { $ne: excludeCategoryId } } : {}),
+    });
+    if (categoryRefs > 0) return;
+
+    const menuRefs = await Menu.countDocuments({
+      restaurantId,
+      image: imageUrl,
+    });
+    if (menuRefs > 0) return;
+
+    await deleteR2ImageIfOwned(imageUrl, restaurantId);
+  } catch (err) {
+    console.error("[R2] category image cleanup skipped:", err.message || err);
+  }
+}
 
 function isValidId(id) {
   return mongoose.Types.ObjectId.isValid(id);
@@ -120,8 +152,10 @@ const updateCategory = async (req, res) => {
     );
 
     // ── R2 cleanup: delete old image if the image URL changed ────
+    // Skips deletion when any other Category/Menu document still
+    // references the same URL.
     if (image !== undefined && category.image && image !== category.image) {
-      deleteR2ImageIfOwned(category.image, restaurantId).catch(() => {});
+      cleanupCategoryImageSafe(restaurantId, category.image, id);
     }
 
     return res.status(200).json({ success: true, message: "Category updated successfully", data: updatedCategory });
@@ -145,8 +179,10 @@ const deleteCategory = async (req, res) => {
     }
 
     // ── R2 cleanup: delete the image object if it was an R2 URL ─
+    // Skips deletion when any other Category/Menu document still
+    // references the same URL.
     if (deleted.image) {
-      deleteR2ImageIfOwned(deleted.image, restaurantId).catch(() => {});
+      cleanupCategoryImageSafe(restaurantId, deleted.image, deleted._id);
     }
 
     return res.status(200).json({ success: true, message: "Category deleted successfully" });

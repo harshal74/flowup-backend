@@ -142,4 +142,22 @@ After completing steps 1–5:
 | URL returns 404 in browser | Custom domain not connected, or DNS not yet propagated |
 | 400 "File content does not match the declared image type" | The file is corrupt or not actually an image |
 | 400 "File is too large" | Image exceeds 5 MB |
+| 400 "Image dimensions are too large" | Image exceeds 40 megapixels |
 | 403 "Staff members can only upload profile images" | A staff token was used with imageType menu/category/logo — by design |
+| 429 "Too many image uploads" | More than 10 uploads per minute from the same IP + restaurant |
+
+## 9. GIF Conversion Behavior
+
+**GIF uploads are converted to static WebP. Only the first frame is
+retained; animation is not preserved.** This is intentional:
+
+- Animated images add significant weight to menu pages and hurt
+  customer load times on mobile data.
+- The Sharp pipeline converts every upload to a single still WebP at
+  quality 80, resized to at most 1200 px wide.
+- If an animated image is ever required, it must be added as a
+  separate, explicit feature — no animated GIF processing exists in
+  the current implementation.
+
+Upload an animated GIF expecting a still image; the first frame is
+what customers will see.

@@ -179,8 +179,13 @@ const updateSettings = async (req, res) => {
     }
 
     // ── Fetch current logo before update (for R2 cleanup) ───────
-    const currentSettings = await Setting.findOne({ restaurantId }).select("restaurantLogo").lean();
-    const oldLogo = currentSettings?.restaurantLogo || "";
+    // Only queried when the logo is actually being changed — avoids
+    // an extra DB read on every unrelated autosave (name, address…).
+    let oldLogo = "";
+    if (req.body.restaurantLogo !== undefined) {
+      const currentSettings = await Setting.findOne({ restaurantId }).select("restaurantLogo").lean();
+      oldLogo = currentSettings?.restaurantLogo || "";
+    }
 
     const settings = await Setting.findOneAndUpdate(
       { restaurantId },
