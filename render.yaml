@@ -25,3 +25,17 @@ services:
         sync: false
       - key: TWILIO_WHATSAPP_FROM
         sync: false
+      # ── Cloudflare R2 image storage (secrets — set values in the Render dashboard) ──
+      # Bucket: flowup-media. Public delivery domain: images.flowup.co.in
+      # (R2_PUBLIC_BASE_URL is not a secret but is environment-specific, so it
+      #  is also managed as a synced-from-dashboard value for parity.)
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_PUBLIC_BASE_URL
+        sync: false
